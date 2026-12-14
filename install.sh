@@ -1,270 +1,197 @@
 #!/usr/bin/env bash
+set -e
 
-if ! which lsb_release >/dev/null
-then
-sudo apt-get install -y lsb-core > null
+# 颜色定义
+GREEN='\033[0;32m'
+YELLOW='\033[1;33m'
+RED='\033[0;31m'
+NC='\033[0m'
+
+echo -e "${GREEN}====================================================${NC}"
+echo -e "${GREEN}  MeshCentral 自动化安装脚本 (Hybrid + WebRTC + MongoDB) ${NC}"
+echo -e "${GREEN}====================================================${NC}"
+
+# 检查是否为 root 或具备 sudo 权限
+if [ "$EUID" -eq 0 ]; then
+  echo -e "${RED}请不要直接使用 root 用户运行此脚本，请使用普通 sudo 用户运行。${NC}"
+  exit 1
 fi
 
-sudo apt-get install -y curl sudo  > null
+# 1. 收集用户自定义配置信息
+echo -e "\n${YELLOW}>>> 请输入基本配置信息：${NC}"
+read -p "请输入你的公网域名 (例如 https://example.com): " dnsnames
+read -p "请输入你的邮箱地址 (用于申请 Let's Encrypt 证书): " letsemail
+read -p "请输入你的公司或组织名称 (用于客户端品牌显示): " coname
+read -p "请输入要创建的管理员用户名: " meshuname
 
-echo "Installing MeshCentral"
-curl -sL https://deb.nodesource.com/setup_18.x | sudo -E bash -
-sudo apt update > null
-sudo apt install -y gcc g++ make
-sudo apt install -y nodejs
-sudo npm install -g npm
+if [[ -z "$dnsnames" || -z "$letsemail" || -z "$coname" || -z "$meshuname" ]]; then
+  echo -e "${RED}所有选项均不能为空，脚本退出。${NC}"
+  exit 1
+fi
 
+# 自动生成随机强密码
+meshpwd=$(tr -dc 'a-zA-Z0-9' < /dev/urandom | fold -w 20 | head -n 1)
+dbuser="meshuser_$(tr -dc 'a-z0-9' < /dev/urandom | fold -w 6 | head -n 1)"
+dbpwd=$(tr -dc 'a-zA-Z0-9' < /dev/urandom | fold -w 24 | head -n 1)
+
+# 2. 更新系统并安装基础依赖
+echo -e "\n${YELLOW}>>> 正在安装系统基础依赖 (curl, jq, gnupg, build-essential)...${NC}"
+sudo apt-get update -y > /dev/null 2>&1
+sudo apt-get install -y curl gnupg ca-certificates lsb-release jq gcc g++ make > /dev/null 2>&1
+
+# 3. 安装 Node.js 22.x (LTS)
+echo -e "${YELLOW}>>> 正在安装 Node.js 22.x LTS...${NC}"
+curl -fsSL https://nodesource.com | sudo -E bash - > /dev/null 2>&1
+sudo apt-get install -y nodejs > /dev/null 2>&1
+sudo setcap 'cap_net_bind_service=+ep' "$(which node)"
+
+# 4. 安装并配置 MongoDB 8.0 (带密码认证)
+echo -e "${YELLOW}>>> 正在安装 MongoDB 8.0...${NC}"
+DISTRO_ID=$(lsb_release -si | tr '[:upper:]' '[:lower:]')
+DISTRO_CODENAME=$(lsb_release -cs)
+
+curl -fsSL https://mongodb.org | sudo gpg --dearmor --yes -o /usr/share/keyrings/mongodb-server-8.0.gpg
+
+if [ "$DISTRO_ID" = "ubuntu" ]; then
+  echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://mongodb.org ${DISTRO_CODENAME}/mongodb-org/8.0 multiverse" | sudo tee /etc/apt/sources.list.d/mongodb-org-8.0.list > /dev/null
+elif [ "$DISTRO_ID" = "debian" ]; then
+  echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] http://mongodb.org ${DISTRO_CODENAME}/mongodb-org/8.0 main" | sudo tee /etc/apt/sources.list.d/mongodb-org-8.0.list > /dev/null
+else
+  echo -e "${RED}不支持的系统发行版: $DISTRO_ID${NC}"
+  exit 1
+fi
+
+sudo apt-get update -y > /dev/null 2>&1
+sudo apt-get install -y mongodb-org > /dev/null 2>&1
+sudo systemctl enable mongod > /dev/null 2>&1
+sudo systemctl start mongod
+
+echo -e "${YELLOW}>>> 正在初始化 MongoDB 数据库与独立认证账号...${NC}"
+sleep 3
+mongosh --quiet --eval "
+  use meshcentral;
+  db.createUser({
+    user: '${dbuser}',
+    pwd: '${dbpwd}',
+    roles: [{ role: 'readWrite', db: 'meshcentral' }]
+  });
+" > /dev/null
+
+# 开启 MongoDB 强制认证
+if ! grep -q "authorization: enabled" /etc/mongod.conf; then
+  echo -e "\nsecurity:\n  authorization: enabled" | sudo tee -a /etc/mongod.conf > /dev/null
+  sudo systemctl restart mongod
+  sleep 3
+fi
+
+# 5. 安装最新版 MeshCentral
+echo -e "${YELLOW}>>> 正在安装最新版 MeshCentral...${NC}"
 sudo mkdir -p /opt/meshcentral/meshcentral-data
-sudo chown ${USER}:${USER} -R /opt/meshcentral
+sudo chown -R "${USER}:${USER}" /opt/meshcentral
 cd /opt/meshcentral
-npm install --save --save-exact meshcentral
-sudo chown ${USER}:${USER} -R /opt/meshcentral
+npm install meshcentral --no-fund --no-audit > /dev/null 2>&1
 
-rm /opt/meshcentral/package.json
+# 6. 使用 jq 生成干净的 config.json (包含 Hybrid + WebRTC + MongoDB 认证)
+echo -e "${YELLOW}>>> 正在生成 Hybrid 混合模式与 WebRTC 配置文件...${NC}"
+MONGO_URI="mongodb://${dbuser}:${dbpwd}@127.0.0.1:27017/meshcentral?authSource=meshcentral"
 
-mesh_pkg="$(
-  cat <<EOF
-{
-  "dependencies": {
-    "acme-client": "4.2.5",
-    "archiver": "5.3.1",
-    "meshcentral": "1.1.9",
-    "otplib": "10.2.3",
-    "pg": "8.7.1",
-    "pgtools": "0.3.2"
-  }
-}
-EOF
-)"
-echo "${mesh_pkg}" >/opt/meshcentral/package.json
+jq -n \
+  --arg cert "$dnsnames" \
+  --arg mongo "$MONGO_URI" \
+  --arg email "$letsemail" \
+  --arg coname "$coname" \
+  '{
+    "$schema": "https://githubusercontent.com",
+    "settings": {
+      "cert": $cert,
+      "WANonly": false,
+      "LANonly": false,
+      "webrtc": true,
+      "port": 443,
+      "redirPort": 80,
+      "MongoDb": $mongo,
+      "MongoDbCol": "meshcentral",
+      "plugins": {
+        "enabled": true
+      },
+      "MaxInvalidLogin": {
+        "time": 5,
+        "count": 5,
+        "coolofftime": 30
+      }
+    },
+    "domains": {
+      "": {
+        "title": ($coname + " Support"),
+        "newAccounts": false,
+        "userNameIsEmail": false,
+        "agentInviteCodes": true,
+        "agentCustomization": {
+          "displayName": ($coname + " Support"),
+          "description": ($coname + " Remote Agent"),
+          "companyName": $coname,
+          "serviceName": ($coname + "Remote")
+        }
+      }
+    },
+    "letsencrypt": {
+      "email": $email,
+      "names": $cert,
+      "production": true
+    }
+  }' > /opt/meshcentral/meshcentral-data/config.json
 
-meshservice="$(cat << EOF
+# 7. 配置 Systemd 后台服务
+echo -e "${YELLOW}>>> 正在配置 Systemd 服务...${NC}"
+sudo tee /etc/systemd/system/meshcentral.service > /dev/null <<EOF
 [Unit]
 Description=MeshCentral Server
-After=network.target
+After=network.target mongod.service
+Requires=mongod.service
+
 [Service]
 Type=simple
 LimitNOFILE=1000000
-ExecStart=/usr/bin/node node_modules/meshcentral
+ExecStart=$(which node) /opt/meshcentral/node_modules/meshcentral
 Environment=NODE_ENV=production
 WorkingDirectory=/opt/meshcentral
 User=${USER}
 Group=${USER}
 Restart=always
 RestartSec=10s
+
 [Install]
 WantedBy=multi-user.target
 EOF
-)"
-echo "${meshservice}" | sudo tee /etc/systemd/system/meshcentral.service > /dev/null
 
-sudo setcap 'cap_net_bind_service=+ep' `which node`
 sudo systemctl daemon-reload
-sudo systemctl enable meshcentral.service
+sudo systemctl enable meshcentral.service > /dev/null 2>&1
+
+# 8. 创建管理员账号并首次启动申请 SSL 证书
+echo -e "${YELLOW}>>> 正在创建管理员账号...${NC}"
+node /opt/meshcentral/node_modules/meshcentral --createaccount "$meshuname" --pass "$meshpwd" --email "$letsemail" > /dev/null 2>&1
+node /opt/meshcentral/node_modules/meshcentral --adminaccount "$meshuname" > /dev/null 2>&1
+
+echo -e "${YELLOW}>>> 正在启动服务并自动申请 Let's Encrypt 证书 (约需 15 秒)...${NC}"
 sudo systemctl start meshcentral.service
-
-if [ -d "/opt/meshcentral/meshcentral-files/" ]; then
-  echo "Folder is there"
-  pause
-fi
-
-echo "You will now be given a choice of what database you want to use"
-
-# Choice for Database
-PS3='Choose your preferred option for database server:'
-DB=("NeDB" "MongoDB" "Postgres")
-select DBOPT in "${DB[@]}"; do
-case $DBOPT in
-"NeDB")
-break
-;;
-
-"MongoDB")
-while ! [[ $CHECK_MESH_SERVICE1 ]]; do
-  CHECK_MESH_SERVICE1=$(sudo systemctl status meshcentral.service | grep "Active: active (running)")
-  echo -ne "Meshcentral not ready yet...${NC}\n"
-  sleep 3
-done
-
-sudo systemctl stop meshcentral
-
-if [ $(lsb_release -si | tr '[:upper:]' '[:lower:]') = "ubuntu" ]
-then
-wget -qO - https://www.mongodb.org/static/pgp/server-5.0.asc | sudo apt-key add -
-echo "deb http://repo.mongodb.org/apt/ubuntu $(lsb_release -cs)/mongodb-org/5.0" multiverse | sudo tee /etc/apt/sources.list.d/mongodb-org-5.0.list
-elif [ $(lsb_release -si | tr '[:upper:]' '[:lower:]') = "debian" ]
-then
-wget -qO - https://www.mongodb.org/static/pgp/server-5.0.asc | sudo apt-key add -
-echo "deb http://repo.mongodb.org/apt/debian $(lsb_release -cs)/mongodb-org/5.0" main | sudo tee /etc/apt/sources.list.d/mongodb-org-5.0.list
-fi
-
-sudo apt-get update > null
-sudo apt-get install -y mongodb-org > null
-sudo systemctl enable mongod
-sudo systemctl start mongod
-sed -i '/"settings": {/a "MongoDb": "mongodb://127.0.0.1:27017/meshcentral",\n"MongoDbCol": "meshcentral",' /opt/meshcentral/meshcentral-data/config.json
-
-while ! [[ $CHECK_MONGO_SERVICE ]]; do
-  CHECK_MONGO_SERVICE=$(sudo systemctl status mongod.service | grep "Active: active (running)")
-  echo -ne "MongoDB is not ready yet...${NC}\n"
-  sleep 3
-done
-
-sudo systemctl start meshcentral.service
-break
-;;
-
-"Postgres")
-while ! [[ $CHECK_MESH_SERVICE2 ]]; do
-  CHECK_MESH_SERVICE2=$(sudo systemctl status meshcentral.service | grep "Active: active (running)")
-  echo -ne "Meshcentral not ready yet...${NC}\n"
-  sleep 3
-done
-
-sudo systemctl stop meshcentral
-sudo apt-get install -y postgresql  > null
-sudo systemctl enable postgresql
-sudo systemctl start postgresql
-
-while ! [[ $CHECK_POSTGRES_SERVICE ]]; do
-  CHECK_POSTGRES_SERVICE=$(sudo systemctl status postgresql.service | grep "Active: active (exited)")
-  echo -ne "PostgreSQL is not ready yet...${NC}\n"
-  sleep 3
-done
-
-DBUSER=$(cat /dev/urandom | tr -dc 'a-z' | fold -w 8 | head -n 1)
-DBPWD=$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 20 | head -n 1)
-
-sudo -u postgres psql -c "CREATE DATABASE meshcentral"
-sudo -u postgres psql -c "CREATE USER ${DBUSER} WITH PASSWORD '${DBPWD}'"
-sudo -u postgres psql -c "ALTER ROLE ${DBUSER} SET client_encoding TO 'utf8'"
-sudo -u postgres psql -c "ALTER ROLE ${DBUSER} SET default_transaction_isolation TO 'read committed'"
-sudo -u postgres psql -c "ALTER ROLE ${DBUSER} SET timezone TO 'UTC'"
-sudo -u postgres psql -c "GRANT ALL PRIVILEGES ON DATABASE meshcentral TO ${DBUSER}"
-
-if ! which jq >/dev/null
-then
-sudo apt-get install -y jq > null
-fi
-
-cat "/opt/meshcentral/meshcentral-data/config.json" |
-    jq " .settings.postgres.user |= \"${DBUSER}\" " |
-    jq " .settings.postgres.password |= \"${DBPWD}\" " |
-    jq " .settings.postgres.port |= \"5432\" " |
-    jq " .settings.postgres.host |= \"localhost\" " > "/opt/meshcentral/meshcentral-data/configdb.json"
-
-mv /opt/meshcentral/meshcentral-data/configdb.json /opt/meshcentral/meshcentral-data/config.json
-
-sudo systemctl start meshcentral.service
-sleep 10
-break
-;;
-
-*) echo "invalid option $REPLY";;
-esac
-done
-
-# Choice for Setup
-
-PS3='Would you like this script to preconfigure best options:'
-DB=("Yes" "No")
-select DBOPT in "${DB[@]}"; do
-case $DBOPT in
-"Yes")
-
-if ! which jq >/dev/null
-then
-sudo apt-get install -y jq > null
-fi
-
-# DNS/SSL Setup
-echo -ne "Enter your preferred domain/dns address ${NC}: "
-read dnsnames
-
-echo -ne "Enter your email address ${NC}: "
-read letsemail
-
-echo -ne "Enter your company name ${NC}: "
-read coname
-
-echo -ne "Enter your preferred username ${NC}: "
-read meshuname
-
-meshpwd=$(cat /dev/urandom | tr -dc 'a-zA-Z0-9' | fold -w 20 | head -n 1)
-
-while ! [[ $CHECK_MESH_SERVICE3 ]]; do
-  CHECK_MESH_SERVICE3=$(sudo systemctl status meshcentral.service | grep "Active: active (running)")
-  echo -ne "Meshcentral not ready yet...${NC}\n"
-  sleep 3
-done
-sudo systemctl stop meshcentral.service
-
-sed -i 's|"_letsencrypt": |"letsencrypt": |g' /opt/meshcentral/meshcentral-data/config.json
-sed -i 's|"_redirPort": |"redirPort": |g' /opt/meshcentral/meshcentral-data/config.json
-sed -i 's|"_cert": |"cert": |g' /opt/meshcentral/meshcentral-data/config.json
-sed -i 's|    "production": false|    "production": true|g' /opt/meshcentral/meshcentral-data/config.json
-sed -i 's|      "_title": "MyServer",|      "title": "'"${coname}"' Support",|g' /opt/meshcentral/meshcentral-data/config.json
-sed -i 's|      "_newAccounts": true,|      "newAccounts": false,|g' /opt/meshcentral/meshcentral-data/config.json
-sed -i 's|      "_userNameIsEmail": true|      "_userNameIsEmail": true,|g' /opt/meshcentral/meshcentral-data/config.json
-sed -i '/     "_userNameIsEmail": true,/a "agentInviteCodes": true,\n "agentCustomization": {\n"displayname": "'"$coname"' Support",\n"description": "'"$coname"' Remote Agent",\n"companyName": "'"$coname"'",\n"serviceName": "'"$coname"'Remote"\n}' /opt/meshcentral/meshcentral-data/config.json
-sed -i '/"settings": {/a "plugins":{\n"enabled": true\n},' /opt/meshcentral/meshcentral-data/config.json
-sed -i '/"settings": {/a "MaxInvalidLogin": {\n"time": 5,\n"count": 5,\n"coolofftime": 30\n},' /opt/meshcentral/meshcentral-data/config.json
-
-   cat "/opt/meshcentral/meshcentral-data/config.json" |     
-jq " .settings.cert |= \"$dnsnames\" " |
-jq " .letsencrypt.email |= \"$letsemail\" " |
-jq " .letsencrypt.names |= \"$dnsnames\" " > /opt/meshcentral/meshcentral-data/config2.json
-mv /opt/meshcentral/meshcentral-data/config2.json /opt/meshcentral/meshcentral-data/config.json
-
-echo "Getting MeshCentral SSL Cert"
-sudo systemctl start meshcentral
-
 sleep 15
-while ! [[ $CHECK_MESH_SERVICE4 ]]; do
-  CHECK_MESH_SERVICE4=$(sudo systemctl status meshcentral.service | grep "Active: active (running)")
-  echo -ne "Meshcentral not ready yet...${NC}\n"
-  sleep 3
-done
-sleep 3
-while ! [[ $CHECK_MESH_SERVICE5 ]]; do
-  CHECK_MESH_SERVICE5=$(sudo systemctl status meshcentral.service | grep "Active: active (running)")
-  echo -ne "Meshcentral not ready yet...${NC}\n"
-  sleep 3
-done
 
-sudo systemctl stop meshcentral
+# 9. 初始化默认设备组 (无人值守/静默连接模式 consent=0)
+echo -e "${YELLOW}>>> 正在初始化默认设备组...${NC}"
+node /opt/meshcentral/node_modules/meshcentral/meshctrl.js --url "wss://${dnsnames}:443" --loginuser "$meshuname" --loginpass "$meshpwd" AddDeviceGroup --name "$coname" > /dev/null 2>&1 || true
+node /opt/meshcentral/node_modules/meshcentral/meshctrl.js --url "wss://${dnsnames}:443" --loginuser "$meshuname" --loginpass "$meshpwd" EditDeviceGroup --group "$coname" --desc "${coname} Support Group" --consent 0 > /dev/null 2>&1 || true
+node /opt/meshcentral/node_modules/meshcentral/meshctrl.js --url "wss://${dnsnames}:443" --loginuser "$meshuname" --loginpass "$meshpwd" EditUser --userid "$meshuname" --realname "${coname} Admin" > /dev/null 2>&1 || true
 
-echo "Creating Username"
+sudo systemctl restart meshcentral.service
 
-node node_modules/meshcentral --createaccount $meshuname --pass $meshpwd --email $letsemail
-sleep 1
-node node_modules/meshcentral --adminaccount $meshuname 
-sleep 3
-sudo systemctl start meshcentral
-while ! [[ $CHECK_MESH_SERVICE6 ]]; do
-  CHECK_MESH_SERVICE6=$(sudo systemctl status meshcentral.service | grep "Active: active (running)")
-  echo -ne "Meshcentral not ready yet...${NC}\n"
-  sleep 3
-done
-
-echo "Setting up defaults on MeshCentral"
-node node_modules/meshcentral/meshctrl.js --url wss://$dnsnames:443 --loginuser $meshuname --loginpass $meshpwd AddDeviceGroup --name "$coname"
-node node_modules/meshcentral/meshctrl.js --url wss://$dnsnames:443 --loginuser $meshuname --loginpass $meshpwd EditDeviceGroup --group "$coname" --desc ''"$coname"' Support Group' --consent 71
-node node_modules/meshcentral/meshctrl.js --url wss://$dnsnames:443 --loginuser $meshuname --loginpass $meshpwd EditUser --userid $meshuname --realname ''"$coname"' Support'
-sudo systemctl restart meshcentral
-
-echo "You can now go to https://$dnsnames and login with "
-echo "$meshuname and $meshpwd"
-echo "Enjoy :)"
-
-break
-;;
-
-"No")
-break
-;;
-
-*) echo "invalid option $REPLY";;
-esac
-done
-
+echo -e "\n${GREEN}====================================================${NC}"
+echo -e "${GREEN}  MeshCentral 安装完成！请妥善保存以下凭据信息：${NC}"
+echo -e "${GREEN}====================================================${NC}"
+echo -e "后台访问地址 : ${YELLOW}https://${dnsnames}${NC}"
+echo -e "管理员用户名 : ${YELLOW}${meshuname}${NC}"
+echo -e "管理员密码   : ${YELLOW}${meshpwd}${NC}"
+echo -e "----------------------------------------------------"
+echo -e "MongoDB 数据库 : ${YELLOW}meshcentral${NC}"
+echo -e "MongoDB 用户名 : ${YELLOW}${dbuser}${NC}"
+echo -e "MongoDB 密码   : ${YELLOW}${dbpwd}${NC}"
+echo -e "${GREEN}====================================================${NC}"
