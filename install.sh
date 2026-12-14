@@ -7,12 +7,12 @@ RED='\033[0;31m'
 NC='\033[0m'
 
 echo -e "${GREEN}====================================================${NC}"
-echo -e "${GREEN}             MeshCentral 自动化安装脚本              ${NC}"
+echo -e "${GREEN}  MeshCentral 自动化安装脚本 (完整链接修正版)       ${NC}"
 echo -e "${GREEN}====================================================${NC}"
 
 # 1. 收集用户自定义配置信息
 echo -e "\n${YELLOW}>>> 请输入基本配置信息：${NC}"
-read -p "请输入你的公网域名 (例如 https://example.com): " dnsnames
+read -p "请输入你的公网域名 (例如 ex.eeds.cc): " dnsnames
 read -p "请输入你的邮箱地址 (用于申请 Let's Encrypt 证书): " letsemail
 read -p "请输入你的公司或组织名称 (用于客户端品牌显示): " coname
 read -p "请输入要创建的管理员用户名: " meshuname
@@ -78,7 +78,7 @@ if ! grep -q "authorization: enabled" /etc/mongod.conf; then
 fi
 
 # 5. 创建专用运行账户并安装 MeshCentral
-echo -e "${YELLOW}>>> 正在安装最新版 MeshCentral...${NC}"
+echo -e "${YELLOW}>>> 正在安装最新版 MeshCentral (约需 1-2 分钟)...${NC}"
 if ! id -u meshcentral >/dev/null 2>&1; then
   useradd -r -m -d /opt/meshcentral -s /usr/sbin/nologin meshcentral
 fi
