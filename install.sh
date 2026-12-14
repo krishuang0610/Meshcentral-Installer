@@ -1,197 +1,221 @@
 #!/usr/bin/env bash
-set -e
+# 新机专用。请先设置公网 DNS 并放行 TCP 80/443。请勿在已有数据库上执行。
+# 参考 https://github.com/techahold/Meshcentral-Installer
+set -Eeuo pipefail
+export PATH=/usr/sbin:/usr/bin:/sbin:/bin
+export LC_ALL=C.UTF-8
+umask 022
+base=/opt/meshcentral
+state=/root/meshcentral-install
+unit=/etc/systemd/system/meshcentral.service
+stage=预检
+die() { printf '失败 [%s] %s\n' "$stage" "$*" >&2; exit 1; }
+trap 'printf "失败 [%s] 第 %s 行，退出码 %s。请查看上方输出。\n" "$stage" "$LINENO" "$?" >&2' ERR
 
-GREEN='\033[0;32m'
-YELLOW='\033[1;33m'
-RED='\033[0;31m'
-NC='\033[0m'
+[[ $EUID == 0 ]] || die '请使用 sudo bash 运行。'
+[[ -d /run/systemd/system ]] || die '需要运行 systemd 的服务器。'
+# shellcheck disable=SC1091
+source /etc/os-release
+case "$ID/${VERSION_CODENAME:-}" in
+  ubuntu/jammy|ubuntu/noble) component=multiverse ;;
+  debian/bookworm) component=main ;;
+  *) die '支持 Ubuntu 22.04、24.04 和 Debian 12。' ;;
+esac
+[[ $(dpkg --print-architecture) == amd64 ]] || die '此版本限 amd64。'
+grep -qw avx /proc/cpuinfo || die 'MongoDB 8.0 需要 CPU 提供 AVX。'
+exec 9>/run/meshcentral-install.lock
+flock -n 9 || die '另一个安装进程正在运行。'
+for path in "$base" "$state" "$unit" /etc/mongod.conf /var/lib/mongodb /var/lib/mongo \
+  /etc/apt/sources.list.d/{mongodb*,nodesource*,mesh-install*} /etc/apt/keyrings/mesh-install*; do
+  [[ ! -e $path && ! -L $path ]] || die "发现已有文件 $path，停止以免覆盖。"
+done
+for svc in meshcentral mongod; do
+  if systemctl cat "$svc.service" >/dev/null 2>&1; then die "已有 $svc 服务。"; fi
+done
+if id meshcentral &>/dev/null || getent group meshcentral >/dev/null; then die '已有 meshcentral 用户或组。'; fi
+if command -v mongod >/dev/null || command -v node >/dev/null; then die '发现已有 MongoDB 或 Node.js，请使用干净主机。'; fi
+check_ports() {
+  local used
+  used=$(ss -H -ltn '( sport = :80 or sport = :443 or sport = :27017 )') || die '无法查询端口。'
+  [[ -z $used ]] || die "端口已被占用 $used"
+}
+if command -v ss >/dev/null; then check_ports; fi
+read -r -p '公网域名（不含协议、端口或路径）: ' host
+read -r -p '证书和管理员邮箱: ' email
+read -r -p '公司名称: ' company
+read -r -p '管理员用户名（小写字母开头）: ' admin
+host=${host,,}
+domain_re='^([a-z0-9]([a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,63}$'
+[[ $host =~ $domain_re && ${#host} -le 253 ]] || die '域名格式不正确。'
+[[ $email =~ ^[a-zA-Z0-9._%+-]+@[^@]+$ && ${email#*@} =~ $domain_re ]] || die '请输入有效邮箱，域名使用小写。'
+[[ $admin =~ ^[a-z][a-z0-9_.-]{0,31}$ ]] || die '用户名限 1–32 位小写字母、数字、点、下划线和短横线。'
+[[ $company =~ [^[:space:]] && ! $company =~ [[:cntrl:]] && ${#company} -le 40 ]] || die '公司名称需 1–40 个可打印字符。'
+getent ahosts "$host" >/dev/null || die '域名在本机无法解析。'
 
-echo -e "${GREEN}====================================================${NC}"
-echo -e "${GREEN}  MeshCentral 自动化安装脚本 (完整链接修正版)       ${NC}"
-echo -e "${GREEN}====================================================${NC}"
-
-# 1. 收集用户自定义配置信息
-echo -e "\n${YELLOW}>>> 请输入基本配置信息：${NC}"
-read -p "请输入你的公网域名 (例如 ex.eeds.cc): " dnsnames
-read -p "请输入你的邮箱地址 (用于申请 Let's Encrypt 证书): " letsemail
-read -p "请输入你的公司或组织名称 (用于客户端品牌显示): " coname
-read -p "请输入要创建的管理员用户名: " meshuname
-
-if [[ -z "$dnsnames" || -z "$letsemail" || -z "$coname" || -z "$meshuname" ]]; then
-  echo -e "${RED}所有选项均不能为空，脚本退出。${NC}"
-  exit 1
+stage=安装依赖
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o APT::Update::Error-Mode=any update
+apt-get install -y ca-certificates curl gnupg openssl iproute2 build-essential python3
+check_ports
+install -d -m 700 "$state"
+install -d -m 755 /etc/apt/keyrings
+keydir=/etc/apt/keyrings/mesh-install
+curl -fsSL --retry 3 https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --dearmor -o "$keydir-node.gpg"
+curl -fsSL --retry 3 https://pgp.mongodb.com/server-8.0.asc | gpg --dearmor -o "$keydir-mongo.gpg"
+chmod 644 "$keydir-node.gpg" "$keydir-mongo.gpg"
+cat >/etc/apt/sources.list.d/mesh-install.list <<EOF
+deb [arch=amd64 signed-by=$keydir-node.gpg] https://deb.nodesource.com/node_22.x nodistro main
+deb [arch=amd64 signed-by=$keydir-mongo.gpg] https://repo.mongodb.org/apt/$ID $VERSION_CODENAME/mongodb-org/8.0 $component
+EOF
+apt-get -o APT::Update::Error-Mode=any update
+apt-get install -y --no-remove nodejs mongodb-org
+version=$(node -p 'process.versions.node')
+if [[ $version != 22.* ]] || ! dpkg --compare-versions "$version" ge 22.21.1; then
+  die "不兼容的 Node.js $version"
 fi
+npm --version
 
-# 自动生成随机强密码
-meshpwd=$(tr -dc 'a-zA-Z0-9' < /dev/urandom | fold -w 20 | head -n 1)
-dbuser="meshuser_$(tr -dc 'a-z0-9' < /dev/urandom | fold -w 6 | head -n 1)"
-dbpwd=$(tr -dc 'a-zA-Z0-9' < /dev/urandom | fold -w 24 | head -n 1)
+stage=保存初始凭据
+umask 077
+dbadminpw=$(openssl rand -hex 32)
+dbpw=$(openssl rand -hex 32)
+webpw=$(openssl rand -hex 20)
+webpw="Mc9!$webpw"
+printf 'https://%s/\nMeshCentral  %s  %s\nMongoDB admin  meshDbAdmin  %s\nMongoDB meshcentral  meshApp  %s\n' \
+  "$host" "$admin" "$webpw" "$dbadminpw" "$dbpw" >"$state/credentials.txt"
 
-# 2. 更新系统并安装基础依赖
-echo -e "\n${YELLOW}>>> 正在安装系统基础依赖...${NC}"
-apt-get update -y > /dev/null 2>&1
-apt-get install -y curl gnupg ca-certificates lsb-release jq gcc g++ make > /dev/null 2>&1
+stage=启用数据库认证
+systemctl stop mongod
+cp -p /etc/mongod.conf "$state/mongod.conf.orig"
+if grep -Eq '^[[:space:]]*security[[:space:]]*:' /etc/mongod.conf; then die '已有安全配置，拒绝追加重复配置。'; fi
+grep -Eq '^[[:space:]]+bindIp:[[:space:]]+127\.0\.0\.1[[:space:]]*$' /etc/mongod.conf || die '数据库未限定到本机。'
+printf '\nsecurity:\n  authorization: enabled\n' >>/etc/mongod.conf
+systemctl enable --now mongod
+mongo() { timeout 40 mongosh --quiet --norc 'mongodb://127.0.0.1:27017/admin?directConnection=true&serverSelectionTimeoutMS=2000' --eval "$1"; }
+wait_for() {
+  local end=$((SECONDS + $1))
+  shift
+  until "$@"; do
+    (( SECONDS < end )) || die '等待超时。请检查服务日志、DNS 和防火墙。'
+    sleep 3
+  done
+}
+ping_db() { mongo 'if (!db.runCommand({ping:1}).ok) quit(1)' >/dev/null 2>&1; }
+wait_for 60 ping_db
+stage=创建数据库账户
+printf '%s\n%s' "$dbadminpw" "$dbpw" | mongo '
+const [adminPw,appPw] = require("fs").readFileSync(0,"utf8").split("\n");
+db.createUser({user:"meshDbAdmin",pwd:adminPw,roles:[{role:"userAdminAnyDatabase",db:"admin"}]});
+db.auth("meshDbAdmin",adminPw);
+db.getSiblingDB("meshcentral").createUser({user:"meshApp",pwd:appPw,roles:[{role:"readWrite",db:"meshcentral"}]});
+'
+unset dbadminpw
 
-# 3. 安装 Node.js 22.x (LTS)
-echo -e "${YELLOW}>>> 正在安装 Node.js 22.x LTS...${NC}"
-curl -fsSL https://nodesource.com | bash - > /dev/null 2>&1
-apt-get install -y nodejs > /dev/null 2>&1
-setcap 'cap_net_bind_service=+ep' "$(which node)"
+stage=安装MeshCentral
+useradd --system --user-group --create-home --home-dir "$base" --shell /usr/sbin/nologin meshcentral
+cd "$base"
+as_mesh() { runuser -u meshcentral -- "$@"; }
+as_mesh mkdir -m 700 meshcentral-data meshcentral-files
+printf '{"name":"meshcentral-server","private":true}\n' | as_mesh tee package.json >/dev/null
+as_mesh npm install --save-exact --no-fund meshcentral@1.3.2 mongodb@4.17.2 @mongodb-js/saslprep@1.3.1 acme-client@4.2.5 otplib@13.4.1
+stage=写入配置
+printf '%s' "$dbpw" | as_mesh node -e '
+const fs = require("fs");
+const [cert,email,company] = process.argv.slice(1);
+const pw = fs.readFileSync(0,"utf8");
+const config = {
+  settings:{cert, WANonly:false, LANonly:false, webRTC:true, port:443, redirPort:80, exactPorts:true,
+    mongoDb:"mongodb://meshApp:"+pw+"@127.0.0.1:27017/meshcentral?authSource=meshcentral",
+    mongoDbName:"meshcentral", plugins:{enabled:false}, maxInvalidLogin:{time:5,count:5,coolofftime:30}},
+  domains:{"":{title:company+" Support", newAccounts:false, userNameIsEmail:false, agentInviteCodes:true,
+    agentCustomization:{displayName:company+" Support", description:company+" Remote Agent",
+      companyName:company,serviceName:"MeshSupportAgent"},
+    userConsentFlags:{desktopnotify:true,terminalnotify:true,filenotify:true,
+      desktopprompt:true,terminalprompt:true,fileprompt:true,desktopprivacybar:true}}},
+  letsencrypt:{email,names:cert,production:true}
+};
+fs.writeFileSync("meshcentral-data/config.json",JSON.stringify(config,null,2)+"\n",{mode:0o600,flag:"wx"});
+' -- "$host" "$email" "$company"
+unset dbpw
 
-# 4. 安装并配置 MongoDB 8.0 (带密码认证)
-echo -e "${YELLOW}>>> 正在安装 MongoDB 8.0...${NC}"
-DISTRO_ID=$(lsb_release -si | tr '[:upper:]' '[:lower:]')
-DISTRO_CODENAME=$(lsb_release -cs)
+stage=创建管理员
+mc=node_modules/meshcentral
+hashed=$(printf '%s' "$webpw" | as_mesh node -e '
+require("meshcentral/pass").hash(require("fs").readFileSync(0,"utf8"),(err,salt,hash)=>{
+  if(err) throw err;
+  process.stdout.write(salt+","+hash);
+},0);')
+[[ $hashed == *,* ]] || die '密码散列生成失败。'
+MESHCENTRAL_HASHPASS="$hashed" as_mesh timeout 300 node "$mc" --createaccount "$admin" --email "$email"
+unset hashed
+as_mesh timeout 120 node "$mc" --adminaccount "$admin"
+check_db() {
+  as_mesh node -e '
+const {MongoClient}=require("mongodb");
+const [user,org,phase,groupName]=process.argv.slice(1);
+const client=new MongoClient(require("./meshcentral-data/config.json").settings.mongoDb,{serverSelectionTimeoutMS:5000});
+(async()=>{
+  await client.connect();
+  const col=client.db("meshcentral").collection("meshcentral");
+  const u=await col.findOne({_id:"user//"+user});
+  if(!u || u.siteadmin!==4294967295 || !u.hash) throw Error("管理员验证失败");
+  if(phase==="final"){
+    if(u.realname!==org+" Admin") throw Error("管理员显示名称未生效");
+    const group=await col.findOne({type:"mesh",name:groupName,desc:org+" Support Group"});
+    if(!group) throw Error("设备组未生效");
+  }
+})().finally(()=>client.close()).catch(e=>{console.error(e.message);process.exitCode=1});
+' -- "$admin" "$company" "$1" "${group:-$company}"
+}
+check_db admin
 
-curl -fsSL https://mongodb.org | gpg --dearmor --yes -o /usr/share/keyrings/mongodb-server-8.0.gpg
-
-if [ "$DISTRO_ID" = "ubuntu" ]; then
-  echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] https://mongodb.org ${DISTRO_CODENAME}/mongodb-org/8.0 multiverse" > /etc/apt/sources.list.d/mongodb-org-8.0.list
-elif [ "$DISTRO_ID" = "debian" ]; then
-  echo "deb [ arch=amd64,arm64 signed-by=/usr/share/keyrings/mongodb-server-8.0.gpg ] http://mongodb.org ${DISTRO_CODENAME}/mongodb-org/8.0 main" > /etc/apt/sources.list.d/mongodb-org-8.0.list
-else
-  echo -e "${RED}不支持的系统发行版: $DISTRO_ID${NC}"
-  exit 1
-fi
-
-apt-get update -y > /dev/null 2>&1
-apt-get install -y mongodb-org > /dev/null 2>&1
-systemctl enable mongod > /dev/null 2>&1
-systemctl start mongod
-
-echo -e "${YELLOW}>>> 正在初始化 MongoDB 数据库与独立认证账号...${NC}"
-sleep 3
-mongosh --quiet --eval "
-  use meshcentral;
-  db.createUser({
-    user: '${dbuser}',
-    pwd: '${dbpwd}',
-    roles: [{ role: 'readWrite', db: 'meshcentral' }]
-  });
-" > /dev/null
-
-# 开启 MongoDB 强制认证
-if ! grep -q "authorization: enabled" /etc/mongod.conf; then
-  echo -e "\nsecurity:\n  authorization: enabled" >> /etc/mongod.conf
-  systemctl restart mongod
-  sleep 3
-fi
-
-# 5. 创建专用运行账户并安装 MeshCentral
-echo -e "${YELLOW}>>> 正在安装最新版 MeshCentral (约需 1-2 分钟)...${NC}"
-if ! id -u meshcentral >/dev/null 2>&1; then
-  useradd -r -m -d /opt/meshcentral -s /usr/sbin/nologin meshcentral
-fi
-
-mkdir -p /opt/meshcentral/meshcentral-data /opt/meshcentral/meshcentral-files
-chown -R meshcentral:meshcentral /opt/meshcentral
-
-cd /opt/meshcentral
-su -s /bin/bash meshcentral -c "npm install meshcentral --no-fund --no-audit" > /dev/null 2>&1
-
-# 6. 生成 config.json (Hybrid + WebRTC + MongoDB 认证)
-echo -e "${YELLOW}>>> 正在生成 Hybrid 混合模式与 WebRTC 配置文件...${NC}"
-MONGO_URI="mongodb://${dbuser}:${dbpwd}@127.0.0.1:27017/meshcentral?authSource=meshcentral"
-
-jq -n \
-  --arg cert "$dnsnames" \
-  --arg mongo "$MONGO_URI" \
-  --arg email "$letsemail" \
-  --arg coname "$coname" \
-  '{
-    "$schema": "https://githubusercontent.com",
-    "settings": {
-      "cert": $cert,
-      "WANonly": false,
-      "LANonly": false,
-      "webrtc": true,
-      "port": 443,
-      "redirPort": 80,
-      "MongoDb": $mongo,
-      "MongoDbCol": "meshcentral",
-      "plugins": {
-        "enabled": true
-      },
-      "MaxInvalidLogin": {
-        "time": 5,
-        "count": 5,
-        "coolofftime": 30
-      }
-    },
-    "domains": {
-      "": {
-        "title": ($coname + " Support"),
-        "newAccounts": false,
-        "userNameIsEmail": false,
-        "agentInviteCodes": true,
-        "agentCustomization": {
-          "displayName": ($coname + " Support"),
-          "description": ($coname + " Remote Agent"),
-          "companyName": $coname,
-          "serviceName": ($coname + "Remote")
-        }
-      }
-    },
-    "letsencrypt": {
-      "email": $email,
-      "names": $cert,
-      "production": true
-    }
-  }' > /opt/meshcentral/meshcentral-data/config.json
-
-chown -R meshcentral:meshcentral /opt/meshcentral
-
-# 7. 配置 Systemd 后台服务
-echo -e "${YELLOW}>>> 正在配置 Systemd 服务...${NC}"
-cat > /etc/systemd/system/meshcentral.service <<EOF
+stage=配置服务
+cat >"$unit" <<'UNIT'
 [Unit]
 Description=MeshCentral Server
-After=network.target mongod.service
+After=network-online.target mongod.service
+Wants=network-online.target
 Requires=mongod.service
 
 [Service]
 Type=simple
-LimitNOFILE=1000000
-ExecStart=$(which node) /opt/meshcentral/node_modules/meshcentral
-Environment=NODE_ENV=production
-WorkingDirectory=/opt/meshcentral
 User=meshcentral
 Group=meshcentral
+WorkingDirectory=/opt/meshcentral
+ExecStart=/usr/bin/node /opt/meshcentral/node_modules/meshcentral
+Environment=NODE_ENV=production
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=true
+UMask=0077
+LimitNOFILE=1000000
 Restart=always
-RestartSec=10s
+RestartSec=10
 
 [Install]
 WantedBy=multi-user.target
-EOF
-
+UNIT
+chmod 644 "$unit"
+systemd-analyze verify "$unit"
 systemctl daemon-reload
-systemctl enable meshcentral.service > /dev/null 2>&1
-
-# 8. 创建管理员账号并首次启动申请 SSL 证书
-echo -e "${YELLOW}>>> 正在创建管理员账号...${NC}"
-su -s /bin/bash meshcentral -c "node /opt/meshcentral/node_modules/meshcentral --createaccount '$meshuname' --pass '$meshpwd' --email '$letsemail'" > /dev/null 2>&1
-su -s /bin/bash meshcentral -c "node /opt/meshcentral/node_modules/meshcentral --adminaccount '$meshuname'" > /dev/null 2>&1
-
-echo -e "${YELLOW}>>> 正在启动服务并自动申请 Let's Encrypt 证书 (约需 15 秒)...${NC}"
-systemctl start meshcentral.service
-sleep 15
-
-# 9. 初始化默认设备组
-echo -e "${YELLOW}>>> 正在初始化默认设备组...${NC}"
-su -s /bin/bash meshcentral -c "node /opt/meshcentral/node_modules/meshcentral/meshctrl.js --url 'wss://${dnsnames}:443' --loginuser '$meshuname' --loginpass '$meshpwd' AddDeviceGroup --name '$coname'" > /dev/null 2>&1 || true
-su -s /bin/bash meshcentral -c "node /opt/meshcentral/node_modules/meshcentral/meshctrl.js --url 'wss://${dnsnames}:443' --loginuser '$meshuname' --loginpass '$meshpwd' EditDeviceGroup --group '$coname' --desc '${coname} Support Group' --consent 0" > /dev/null 2>&1 || true
-su -s /bin/bash meshcentral -c "node /opt/meshcentral/node_modules/meshcentral/meshctrl.js --url 'wss://${dnsnames}:443' --loginuser '$meshuname' --loginpass '$meshpwd' EditUser --userid '$meshuname' --realname '${coname} Admin'" > /dev/null 2>&1 || true
-
-systemctl restart meshcentral.service
-
-echo -e "\n${GREEN}====================================================${NC}"
-echo -e "${GREEN}  MeshCentral 安装完成！请妥善保存以下凭据信息：${NC}"
-echo -e "${GREEN}====================================================${NC}"
-echo -e "后台访问地址 : ${YELLOW}https://${dnsnames}${NC}"
-echo -e "管理员用户名 : ${YELLOW}${meshuname}${NC}"
-echo -e "管理员密码   : ${YELLOW}${meshpwd}${NC}"
-echo -e "----------------------------------------------------"
-echo -e "MongoDB 数据库 : ${YELLOW}meshcentral${NC}"
-echo -e "MongoDB 用户名 : ${YELLOW}${dbuser}${NC}"
-echo -e "MongoDB 密码   : ${YELLOW}${dbpwd}${NC}"
-echo -e "${GREEN}====================================================${NC}"
+systemctl enable --now meshcentral
+stage=等待受信任的HTTPS证书
+https_ready() {
+  systemctl is-active --quiet meshcentral &&
+    curl --noproxy '*' --resolve "$host:443:127.0.0.1" --max-time 8 -fs "https://$host/" -o /dev/null
+}
+printf '等待证书，最多约 5 分钟。日志可用 journalctl -u meshcentral -f 查看。\n'
+wait_for 300 https_ready
+stage=初始化设备组
+ctrl() {
+  MESHCTRL_LOGINPASS="$webpw" as_mesh timeout 45 node "$mc/meshctrl.js" \
+    "$@" --url wss://127.0.0.1:443 --loginuser "$admin"
+}
+group="$company"
+if [[ $group =~ ^[0-9]+$ ]]; then group="$company Support"; fi
+ctrl AddDeviceGroup "--name=$group" "--desc=$company Support Group"
+ctrl EditUser --userid "user//$admin" "--realname=$company Admin"
+unset webpw
+wait_for 15 check_db final
+https_ready || die '最终 HTTPS 检查失败。'
+printf '安装完成 https://%s/\n初始凭据保存在 %s/credentials.txt，限 root 读取。请安全保存并及时更换初始密码。\n' "$host" "$state"
